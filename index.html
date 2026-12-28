@@ -1,0 +1,959 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Virtual Display</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #000;
+      color: #eee;
+      font-family: system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #stage {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #000;
+      touch-action: none;
+    }
+    canvas, #native-screen {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #000;
+      pointer-events: none;
+    }
+    [hidden] { display: none !important; }
+    #hud {
+      position: fixed;
+      top: 12px;
+      right: 12px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 12px;
+      border-radius: 999px;
+      background: rgba(20, 20, 20, 0.72);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      font-size: 13px;
+      z-index: 10;
+      transition: opacity 0.25s ease;
+    }
+    #hud.dimmed {
+      opacity: 0.25;
+    }
+    #hud:hover, #hud:active {
+      opacity: 1;
+    }
+    #stage:fullscreen #hud,
+    #stage:-webkit-full-screen #hud {
+      display: none;
+    }
+    #status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #f59e0b;
+    }
+    #status-dot.live {
+      background: #22c55e;
+    }
+    #status-dot.error {
+      background: #ef4444;
+    }
+    button {
+      appearance: none;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      background: rgba(255, 255, 255, 0.12);
+      color: #fff;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:active {
+      background: rgba(255, 255, 255, 0.24);
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="screen" width="1920" height="1080"></canvas>
+    <video id="native-screen" autoplay muted playsinline disablepictureinpicture hidden></video>
+    <div id="hud">
+      <span id="status-dot"></span>
+      <span id="status-text">Connecting...</span>
+      <span id="touch-indicator" hidden>Touch ON</span>
+      <button id="fs-btn" type="button">Fullscreen</button>
+    </div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById("screen");
+    const video = document.getElementById("native-screen");
+    const statusDot = document.getElementById("status-dot");
+    const statusText = document.getElementById("status-text");
+    const hudEl = document.getElementById("hud");
+    const fsBtn = document.getElementById("fs-btn");
+    const touchIndicator = document.getElementById("touch-indicator");
+    const stageEl = document.getElementById("stage");
+
+    let ws = null;
+    let decoder = null;
+    let audioDecoder = null;
+    let audioCtx = null;
+    let audioActive = false;
+    let nextAudioTime = 0;
+    let gotKeyframe = false;
+    let frameCount = 0;
+    let statsTimer = null;
+    let decoderMode = "";
+    let activeCodec = "";
+    let reconnectTimer = null;
+    let wakeLock = null;
+    let sessionEnded = false;
+    let decoderConfig = null;
+    let pendingFrame = null;
+    let renderRequest = null;
+    let receivedCount = 0, decodedCount = 0, drawSkips = 0, decodePeak = 0;
+    let statsAt = 0;
+    let fullscreenRequested = false;
+    // A/B options: render=native|canvas|gl|raf, decoder=hw|auto|sw.
+    const query = new URLSearchParams(location.search);
+    const profile = (query.get("profile") || "").split("-");
+    const requestedRenderer = query.get("render") || profile[0] || "auto";
+    const requestedDecoder = query.get("decoder") || profile[1] || "hw";
+    const preferences = requestedDecoder === "sw"
+      ? ["prefer-software", "no-preference", "prefer-hardware"]
+      : requestedDecoder === "auto"
+        ? ["no-preference", "prefer-hardware", "prefer-software"]
+        : ["prefer-hardware", "no-preference", "prefer-software"];
+    let rendererMode = "canvas";
+    let nativeState = null;
+    let overloadSince = null;
+    const queueSoftLimit = 8, queueHardLimit = 16;
+    let touchEnabled = false;
+    let hasVisibleFrame = false;
+    const touchPoints = new Map();
+    let touchMoveTimer = null, touchHeartbeat = null, lastTouchSent = 0;
+    const maxTouches = 10;
+
+
+
+
+    function unlockAudio() {
+      if (!("AudioContext" in window || "webkitAudioContext" in window)) return;
+      if (!audioCtx) {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        audioCtx = new Ctx({ sampleRate: 48000, latencyHint: "interactive" });
+      }
+      if (audioCtx.state === "suspended") {
+        audioCtx.resume().catch(() => {});
+      }
+    }
+
+    function initAudioDecoder() {
+      if (!("AudioDecoder" in window)) return;
+      if (audioDecoder && audioDecoder.state !== "closed") {
+        audioDecoder.close();
+      }
+      nextAudioTime = audioCtx ? audioCtx.currentTime + 0.03 : 0;
+      audioDecoder = new AudioDecoder({
+        output: (audioData) => {
+          if (!audioActive || !audioCtx || audioCtx.state !== "running") {
+            audioData.close();
+            return;
+          }
+          const numFrames = audioData.numberOfFrames;
+          const numChannels = Math.min(2, audioData.numberOfChannels);
+          const audioBuf = audioCtx.createBuffer(numChannels, numFrames, audioData.sampleRate);
+          let copied = false;
+          try {
+            for (let ch = 0; ch < numChannels; ch++) {
+              audioData.copyTo(audioBuf.getChannelData(ch), { planeIndex: ch, format: "f32-planar" });
+            }
+            copied = true;
+          } catch (_) {}
+
+          if (!copied) {
+            try {
+              const interleaved = new Float32Array(numFrames * audioData.numberOfChannels);
+              audioData.copyTo(interleaved, { planeIndex: 0, format: "f32" });
+              for (let ch = 0; ch < numChannels; ch++) {
+                const dst = audioBuf.getChannelData(ch);
+                for (let i = 0; i < numFrames; i++) {
+                  dst[i] = interleaved[i * audioData.numberOfChannels + ch];
+                }
+              }
+            } catch (_) {
+              audioData.close();
+              return;
+            }
+          }
+          audioData.close();
+
+          const now = audioCtx.currentTime;
+          if (nextAudioTime < now || nextAudioTime > now + 0.12) {
+            nextAudioTime = now + 0.02;
+          }
+          const src = audioCtx.createBufferSource();
+          src.buffer = audioBuf;
+          src.connect(audioCtx.destination);
+          src.start(nextAudioTime);
+          nextAudioTime += audioBuf.duration;
+        },
+        error: (err) => {
+          console.error("AudioDecoder error:", err);
+        }
+      });
+      audioDecoder.configure({
+        codec: "opus",
+        sampleRate: 48000,
+        numberOfChannels: 2
+      });
+    }
+
+    function setAudioActive(active) {
+      if (active === audioActive) return;
+      audioActive = active;
+      if (active) {
+        unlockAudio();
+        initAudioDecoder();
+      } else if (audioDecoder && audioDecoder.state !== "closed") {
+        audioDecoder.close();
+        audioDecoder = null;
+      }
+    }
+
+    async function requestWakeLock() {
+      if (!("wakeLock" in navigator) || wakeLock) return;
+      try {
+        wakeLock = await navigator.wakeLock.request("screen");
+        wakeLock.addEventListener("release", () => {
+          wakeLock = null;
+        });
+      } catch (_) {}
+    }
+
+    function releaseWakeLock() {
+      if (wakeLock) {
+        wakeLock.release().catch(() => {});
+        wakeLock = null;
+      }
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && ws && ws.readyState === WebSocket.OPEN) {
+        requestWakeLock();
+      } else {
+        clearTouches();
+      }
+    });
+
+    let gl = null;
+    let glTexture = null;
+    let ctx2d = null;
+    let textureWidth = 0, textureHeight = 0;
+    let reuseTexture = true, textureReuseChecked = false;
+
+    function initCanvas(mode) {
+      rendererMode = mode;
+      hasVisibleFrame = false;
+      canvas.hidden = false;
+      video.hidden = true;
+      if (gl || ctx2d) return;
+      if (mode === "gl" || mode === "raf") {
+        gl = canvas.getContext("webgl2", { alpha: false, desynchronized: true, antialias: false })
+          || canvas.getContext("webgl", { alpha: false, desynchronized: true, antialias: false });
+      }
+      if (gl) {
+        const vsSrc = `
+          attribute vec2 aPos;
+          varying vec2 vUv;
+          void main() {
+            vUv = vec2((aPos.x + 1.0) * 0.5, 1.0 - (aPos.y + 1.0) * 0.5);
+            gl_Position = vec4(aPos, 0.0, 1.0);
+          }
+        `;
+        const fsSrc = `
+          precision mediump float;
+          varying vec2 vUv;
+          uniform sampler2D uTex;
+          void main() {
+            gl_FragColor = texture2D(uTex, vUv);
+          }
+        `;
+        const compile = (type, src) => {
+          const s = gl.createShader(type);
+          gl.shaderSource(s, src);
+          gl.compileShader(s);
+          return s;
+        };
+        const prog = gl.createProgram();
+        gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+        gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+        gl.linkProgram(prog);
+        gl.useProgram(prog);
+
+        const buf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+        const loc = gl.getAttribLocation(prog, "aPos");
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+        glTexture = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, glTexture);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      } else {
+        if (rendererMode === "gl") rendererMode = "canvas";
+        ctx2d = canvas.getContext("2d", { alpha: false, desynchronized: true });
+        if (!ctx2d) throw new Error("No available canvas renderer");
+      }
+    }
+
+    function stopNativeRenderer() {
+      const state = nativeState;
+      nativeState = null;
+      if (!state) return;
+      if (state.callbackId !== null && video.cancelVideoFrameCallback) {
+        video.cancelVideoFrameCallback(state.callbackId);
+      }
+      state.generator.stop();
+      state.writer.abort().catch(() => {});
+      video.pause();
+      video.srcObject = null;
+      video.hidden = true;
+    }
+
+    function fallbackCanvas(reason) {
+      console.warn("Native video renderer unavailable:", reason);
+      clearRenderQueue();
+      clearTouches();
+      stopNativeRenderer();
+      initCanvas("canvas");
+    }
+
+    function startRenderer() {
+      if (requestedRenderer === "canvas" || requestedRenderer === "gl" ||
+          requestedRenderer === "raf" || requestedRenderer === "direct") {
+        initCanvas(requestedRenderer === "direct" ? "canvas" : requestedRenderer);
+        return;
+      }
+      // Chromium's native MediaStream renderer avoids uploading every
+      // decoded frame into a canvas texture on the JS/main thread.
+      if (!("MediaStreamTrackGenerator" in window)) {
+        initCanvas("canvas");
+        return;
+      }
+      let generator = null, writer = null;
+      try {
+        generator = new window.MediaStreamTrackGenerator({kind: "video"});
+        writer = generator.writable.getWriter();
+        const state = {generator, writer, busy: false, callbackId: null,
+                       lastPresented: null, submitted: 0, lastPresentedAt: performance.now(),
+                       lastSubmittedAt: 0, writeStartedAt: 0};
+        nativeState = state;
+        rendererMode = "native";
+        canvas.hidden = true;
+        video.hidden = false;
+        video.muted = true;
+        video.srcObject = new MediaStream([generator]);
+        if (video.requestVideoFrameCallback) {
+          const countPresented = (_, meta) => {
+            if (nativeState !== state) return;
+            frameCount += state.lastPresented === null ? 1 :
+              Math.max(0, meta.presentedFrames - state.lastPresented);
+            state.lastPresented = meta.presentedFrames;
+            hasVisibleFrame = true;
+            state.lastPresentedAt = performance.now();
+            state.callbackId = video.requestVideoFrameCallback(countPresented);
+          };
+          state.callbackId = video.requestVideoFrameCallback(countPresented);
+        }
+        video.play().catch(error => {
+          if (nativeState === state) fallbackCanvas(error.message);
+        });
+      } catch (error) {
+        if (!nativeState) {
+          if (generator) generator.stop();
+          if (writer) writer.abort().catch(() => {});
+        }
+        fallbackCanvas(error.message);
+      }
+    }
+
+    function submitNative(frame, state) {
+      state.busy = true;
+      state.writeStartedAt = performance.now();
+      // Only a single write may be in flight. The generator takes ownership
+      // of the frame; close is idempotent and also covers failed writes.
+      Promise.resolve().then(() => state.writer.write(frame)).then(() => {
+        state.submitted++;
+        state.lastSubmittedAt = performance.now();
+      }).catch(error => {
+        if (nativeState === state) fallbackCanvas(error.message);
+      }).finally(() => {
+        frame.close();
+        state.busy = false;
+        if (nativeState === state && pendingFrame) {
+          const newest = pendingFrame;
+          pendingFrame = null;
+          submitNative(newest, state);
+        }
+      });
+    }
+
+    function checkNativePresentation(now) {
+      const state = nativeState;
+      if (!state) return;
+      if (state.busy && now - state.writeStartedAt > 1500) {
+        fallbackCanvas("native write stalled");
+        return;
+      }
+      // Older Chromium builds may not implement requestVideoFrameCallback.
+      // Video playback quality provides a fallback presentation counter.
+      if (!video.requestVideoFrameCallback && video.getVideoPlaybackQuality) {
+        const quality = video.getVideoPlaybackQuality();
+        const presented = Math.max(0, quality.totalVideoFrames - quality.droppedVideoFrames);
+        if (presented > (state.lastPresented || 0)) {
+          frameCount += presented - (state.lastPresented || 0);
+          state.lastPresented = presented;
+          hasVisibleFrame = true;
+          state.lastPresentedAt = now;
+        }
+      }
+      // If the API exists but the native sink is stuck, do not leave a black
+      // screen. Keep the wire protocol and switch only the rendering path.
+      if (state.submitted >= 20 && now - state.lastPresentedAt > 2500 &&
+          now - state.lastSubmittedAt < 1000 &&
+          (video.requestVideoFrameCallback || video.getVideoPlaybackQuality)) {
+        fallbackCanvas("no presented frame in 2.5 seconds");
+      }
+    }
+
+    function clearRenderQueue() {
+      if (renderRequest !== null) cancelAnimationFrame(renderRequest);
+      renderRequest = null;
+      if (pendingFrame) pendingFrame.close();
+      pendingFrame = null;
+    }
+
+    function drawFrame(frame) {
+      try {
+        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+          canvas.width = frame.displayWidth;
+          canvas.height = frame.displayHeight;
+          if (gl) gl.viewport(0, 0, canvas.width, canvas.height);
+        }
+        if (gl) {
+          gl.bindTexture(gl.TEXTURE_2D, glTexture);
+          let updated = false;
+          if (reuseTexture && textureWidth === canvas.width && textureHeight === canvas.height) {
+            try {
+              gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+              updated = true;
+              // WebGL may signal an unsupported upload without throwing.
+              // Check the first subimage upload only, not every frame.
+              if (!textureReuseChecked) {
+                textureReuseChecked = true;
+                if (gl.getError() !== gl.NO_ERROR) updated = reuseTexture = false;
+              }
+            } catch (_) {
+              reuseTexture = false;
+            }
+          }
+          if (!updated) {
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+            if (textureWidth !== canvas.width || textureHeight !== canvas.height) textureReuseChecked = false;
+            textureWidth = canvas.width;
+            textureHeight = canvas.height;
+          }
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        } else if (ctx2d) {
+          ctx2d.drawImage(frame, 0, 0, canvas.width, canvas.height);
+        }
+        frameCount++;
+        hasVisibleFrame = true;
+      } finally {
+        frame.close();
+      }
+    }
+
+    function renderFrame(frame) {
+      decodedCount++;
+      if (nativeState && !nativeState.busy) {
+        submitNative(frame, nativeState);
+        return;
+      }
+      if (!nativeState && rendererMode !== "raf") {
+        drawFrame(frame);
+        return;
+      }
+      // Decoding must preserve the entire H.264 reference chain. Only
+      // discard already-decoded images, never arbitrary compressed deltas.
+      if (pendingFrame) {
+        pendingFrame.close();
+        drawSkips++;
+      }
+      pendingFrame = frame;
+      if (nativeState) return; // one newest pending frame while native write finishes
+      if (renderRequest === null) {
+        renderRequest = requestAnimationFrame(() => {
+          renderRequest = null;
+          const newest = pendingFrame;
+          pendingFrame = null;
+          if (newest) drawFrame(newest);
+        });
+      }
+    }
+
+    function resetDecodeQueue() {
+      gotKeyframe = false;
+      overloadSince = null;
+      clearRenderQueue();
+      if (decoder && decoder.state !== "closed" && decoderConfig) {
+        decoder.reset();
+        decoder.configure(decoderConfig);
+      }
+    }
+
+    function requestKeyframe() {
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send("keyframe");
+    }
+
+    // Coordinates are normalized against object-fit: contain, not the
+    // whole viewport. Reject new contacts in the letterbox bars.
+    function normalizedPoint(px, py, rect, width, height, clamp = false) {
+      if (!(width > 0 && height > 0 && rect.width > 0 && rect.height > 0)) return null;
+      const scale = Math.min(rect.width / width, rect.height / height);
+      const w = width * scale, h = height * scale;
+      const left = rect.left + (rect.width - w) / 2;
+      const top = rect.top + (rect.height - h) / 2;
+      const x = (px - left) / w, y = (py - top) / h;
+      if (!clamp && (x < 0 || x > 1 || y < 0 || y > 1)) return null;
+      return [Math.max(0, Math.min(1, x)), Math.max(0, Math.min(1, y))];
+    }
+
+    function pointForEvent(event, clamp = false) {
+      const element = nativeState ? video : canvas;
+      const width = nativeState ? video.videoWidth : canvas.width;
+      const height = nativeState ? video.videoHeight : canvas.height;
+      if (!hasVisibleFrame) return null;
+      return normalizedPoint(event.clientX, event.clientY,
+                             element.getBoundingClientRect(), width, height, clamp);
+    }
+
+    function canSendTouch() {
+      return touchEnabled && ws && ws.readyState === WebSocket.OPEN;
+    }
+
+    function sendTouchSnapshot() {
+      if (touchMoveTimer !== null) clearTimeout(touchMoveTimer);
+      touchMoveTimer = null;
+      if (!canSendTouch()) return;
+      if (ws.bufferedAmount > 32768) {
+        clearTouches();
+        return;
+      }
+      lastTouchSent = performance.now();
+      ws.send("touch:" + JSON.stringify(Array.from(touchPoints, ([id, point]) => [id, ...point])));
+    }
+
+    function clearTouches(notify = true) {
+      if (touchMoveTimer !== null) clearTimeout(touchMoveTimer);
+      if (touchHeartbeat !== null) clearInterval(touchHeartbeat);
+      touchMoveTimer = touchHeartbeat = null;
+      const ids = Array.from(touchPoints.keys());
+      touchPoints.clear();
+      for (const id of ids) {
+        try { if (stageEl.hasPointerCapture(id)) stageEl.releasePointerCapture(id); } catch (_) {}
+      }
+      if (notify && ids.length && canSendTouch()) ws.send("touch:cancel");
+    }
+
+    function setTouchEnabled(active) {
+      if (!active) clearTouches();
+      touchEnabled = active;
+      touchIndicator.hidden = !active;
+    }
+
+    function startTouchHeartbeat() {
+      if (touchHeartbeat !== null) return;
+      touchHeartbeat = setInterval(() => {
+        if (touchPoints.size) sendTouchSnapshot();
+      }, 100);
+    }
+
+    stageEl.addEventListener("pointerdown", event => {
+      if (!canSendTouch() || event.target.closest?.("#hud") ||
+          touchPoints.size >= maxTouches || touchPoints.has(event.pointerId) ||
+          (event.pointerType === "mouse" && event.button !== 0)) return;
+      const point = pointForEvent(event);
+      if (!point) return;
+      event.preventDefault();
+      unlockAudio();
+      touchPoints.set(event.pointerId, point);
+      try { stageEl.setPointerCapture(event.pointerId); } catch (_) {}
+      sendTouchSnapshot(); // never throttle a new contact
+      if (touchPoints.size) startTouchHeartbeat();
+    }, {passive:false});
+
+    stageEl.addEventListener("pointermove", event => {
+      if (!touchPoints.has(event.pointerId)) return;
+      event.preventDefault();
+      const point = pointForEvent(event, true);
+      if (!point) { clearTouches(); return; }
+      touchPoints.set(event.pointerId, point);
+      // At most ~125 updates/s; down/up transitions are sent immediately.
+      const delay = 8 - (performance.now() - lastTouchSent);
+      if (delay <= 0) sendTouchSnapshot();
+      else if (touchMoveTimer === null) touchMoveTimer = setTimeout(sendTouchSnapshot, delay);
+    }, {passive:false});
+
+    stageEl.addEventListener("pointerup", event => {
+      if (!touchPoints.has(event.pointerId)) return;
+      event.preventDefault();
+      unlockAudio();
+      const point = pointForEvent(event, true);
+      if (!point) { clearTouches(); return; }
+      const previous = touchPoints.get(event.pointerId);
+      if (point[0] !== previous[0] || point[1] !== previous[1] || touchMoveTimer !== null) {
+        touchPoints.set(event.pointerId, point);
+        sendTouchSnapshot(); // final UPDATE before UP at the same coordinates
+      }
+      touchPoints.delete(event.pointerId);
+      sendTouchSnapshot();
+      try { if (stageEl.hasPointerCapture(event.pointerId)) stageEl.releasePointerCapture(event.pointerId); } catch (_) {}
+      if (!touchPoints.size && touchHeartbeat !== null) {
+        clearInterval(touchHeartbeat);
+        touchHeartbeat = null;
+      }
+    }, {passive:false});
+    stageEl.addEventListener("pointercancel", event => {
+      if (touchPoints.has(event.pointerId)) clearTouches();
+    });
+    stageEl.addEventListener("lostpointercapture", event => {
+      if (touchPoints.has(event.pointerId)) clearTouches();
+    });
+    stageEl.addEventListener("contextmenu", event => {
+      if (touchEnabled && !event.target.closest?.("#hud")) event.preventDefault();
+    });
+    window.addEventListener("blur", () => clearTouches());
+    window.addEventListener("pagehide", () => clearTouches());
+    window.addEventListener("resize", () => clearTouches());
+
+    function setStatus(state, text) {
+      statusDot.className = state;
+      statusText.textContent = text;
+      if (state === "live") {
+        setTimeout(() => hudEl.classList.add("dimmed"), 3000);
+      } else {
+        hudEl.classList.remove("dimmed");
+      }
+    }
+
+    function requestAutoFullscreen(retries = 2) {
+      const fsNow = document.fullscreenElement || document.webkitFullscreenElement;
+      if (touchEnabled || fsNow || !ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send("need_fullscreen");
+      if (retries > 1) {
+        setTimeout(() => requestAutoFullscreen(retries - 1), 1200);
+      }
+    }
+
+    function toggleFullscreen() {
+      const fsElement = document.fullscreenElement || document.webkitFullscreenElement;
+      if (!fsElement) {
+        if (stageEl.requestFullscreen) {
+          stageEl.requestFullscreen().catch(() => {});
+        } else if (stageEl.webkitRequestFullscreen) {
+          stageEl.webkitRequestFullscreen();
+        }
+      } else {
+        if (document.exitFullscreen) {
+          document.exitFullscreen().catch(() => {});
+        } else if (document.webkitExitFullscreen) {
+          document.webkitExitFullscreen();
+        }
+      }
+    }
+
+    fsBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      unlockAudio();
+      toggleFullscreen();
+    });
+    stageEl.addEventListener("click", () => {
+      unlockAudio();
+      const fsElement = document.fullscreenElement || document.webkitFullscreenElement;
+      if (!touchEnabled && !fsElement) {
+        toggleFullscreen();
+      }
+    });
+    document.addEventListener("fullscreenchange", () => {
+      clearTouches();
+      fsBtn.textContent = document.fullscreenElement ? "Exit Fullscreen" : "Fullscreen";
+    });
+
+    async function initDecoder(preferredCodec = null, minPreference = 0) {
+      if (!("VideoDecoder" in window)) {
+        setStatus("error", "WebCodecs not supported (use Chrome)");
+        return false;
+      }
+      if (decoder && decoder.state !== "closed") {
+        decoder.close();
+      }
+      clearRenderQueue();
+      gotKeyframe = false;
+
+      let chosenConfig = null;
+      const codecs = preferredCodec ? [preferredCodec] : ["avc1.42E01F", "avc1.420028"];
+      for (const codec of codecs) {
+        for (const hw of preferences.slice(minPreference)) {
+          const cfg = {
+            codec,
+            optimizeForLatency: true,
+            hardwareAcceleration: hw
+          };
+          try {
+            const support = await VideoDecoder.isConfigSupported(cfg);
+            if (support.supported) {
+              chosenConfig = cfg;
+              decoderMode = hw === "prefer-hardware" ? "hw" : (hw === "prefer-software" ? "sw" : "auto");
+              break;
+            }
+          } catch (_) {}
+        }
+        if (chosenConfig) break;
+      }
+
+      if (!chosenConfig) {
+        setStatus("error", "H.264 WebCodecs unsupported");
+        return false;
+      }
+
+      decoder = new VideoDecoder({
+        output: renderFrame,
+        error: (err) => {
+          console.error("VideoDecoder error:", err);
+          setStatus("error", `Decoder error: ${err.message || err}`);
+          gotKeyframe = false;
+          clearRenderQueue();
+          const connection = ws;
+          const failedCodec = activeCodec;
+          const retryPreference = preferences.indexOf(decoderConfig.hardwareAcceleration) + 1;
+          if (retryPreference < preferences.length && connection && connection.readyState === WebSocket.OPEN) {
+            setTimeout(async () => {
+              if (ws === connection && connection.readyState === WebSocket.OPEN &&
+                  await initDecoder(failedCodec, retryPreference)) requestKeyframe();
+            }, 300);
+          }
+        }
+      });
+      decoderConfig = chosenConfig;
+      decoder.configure(decoderConfig);
+      activeCodec = chosenConfig.codec;
+      return true;
+    }
+
+    async function connect() {
+      if (!(await initDecoder())) return;
+      startRenderer();
+
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(`${proto}//${location.host}/ws`);
+      ws.binaryType = "arraybuffer";
+
+      ws.onopen = () => {
+        setTouchEnabled(false);
+        hasVisibleFrame = false;
+        requestWakeLock();
+        setStatus("", "Waiting for keyframe...");
+        frameCount = receivedCount = decodedCount = drawSkips = decodePeak = 0;
+        statsAt = performance.now();
+        fullscreenRequested = false;
+        if (statsTimer) clearInterval(statsTimer);
+        statsTimer = setInterval(() => {
+          const now = performance.now();
+          checkNativePresentation(now);
+          const elapsed = Math.max(0.001, (now - statsAt) / 1000);
+          const rate = n => Math.round(n / elapsed * 10) / 10;
+          const stats = [rate(receivedCount), rate(decodedCount), rate(frameCount),
+                         decodePeak, drawSkips, decoderMode, rendererMode];
+          if (gotKeyframe) {
+            statusText.textContent = `Live (${stats[2]} fps · ${rendererMode} · ${decoderMode} pref)`;
+          }
+          if (ws && ws.readyState === WebSocket.OPEN) ws.send("stats:" + JSON.stringify(stats));
+          frameCount = receivedCount = decodedCount = drawSkips = decodePeak = 0;
+          statsAt = now;
+        }, 1000);
+      };
+
+      ws.onmessage = (event) => {
+        if (typeof event.data === "string") {
+          if (event.data === "input:touch") setTouchEnabled(true);
+          else if (event.data === "input:off") setTouchEnabled(false);
+          else if (event.data === "audio:on") setAudioActive(true);
+          else if (event.data === "audio:off") setAudioActive(false);
+          else if (event.data === "shutdown") {
+            sessionEnded = true;
+            setTouchEnabled(false);
+            setStatus("", "Session ended");
+            const fsNow = document.fullscreenElement || document.webkitFullscreenElement;
+            if (fsNow && document.exitFullscreen) {
+              document.exitFullscreen().catch(() => {});
+            }
+          }
+          return;
+        }
+        if (!(event.data instanceof ArrayBuffer) || event.data.byteLength <= 9) return;
+        const view = new DataView(event.data);
+        const pktType = view.getUint8(0);
+        const ptsUs = Number(view.getBigUint64(1, true));
+        const payload = new Uint8Array(event.data, 9);
+
+        if (pktType === 2) {
+          if (audioActive && audioDecoder && audioDecoder.state === "configured") {
+            audioDecoder.decode(new EncodedAudioChunk({
+              type: "key",
+              timestamp: ptsUs,
+              data: payload
+            }));
+          }
+          return;
+        }
+
+        if (pktType !== 0 && pktType !== 1) return;
+        receivedCount++;
+        const isKey = pktType === 1;
+        if (!decoder || decoder.state !== "configured") return;
+        // Annex-B SPS advertises the actual profile, constraints and level.
+        // Supports Windows encoders and high-resolution streams without changing framing.
+        if (isKey && decoder && decoder.state !== "closed") {
+          for (let i = 0; i + 7 < payload.length; i++) {
+            let prefix = 0;
+            if (payload[i] === 0 && payload[i+1] === 0) {
+              if (payload[i+2] === 1) prefix = 3;
+              else if (payload[i+2] === 0 && payload[i+3] === 1) prefix = 4;
+            }
+            const j = i + prefix;
+            if (prefix && (payload[j] & 31) === 7) {
+              const codec = "avc1." + Array.from(payload.slice(j+1,j+4),
+                b => b.toString(16).padStart(2,"0")).join("");
+              if (codec.toLowerCase() !== activeCodec.toLowerCase()) {
+                try {
+                  // Keep the original hardware-decoding preference when the
+                  // actual SPS advertises a different level/profile.
+                  decoderConfig = {...decoderConfig, codec};
+                  resetDecodeQueue();
+                  activeCodec = codec;
+                } catch(err) {
+                  setStatus("error", "Unsupported H.264 stream: " + err.message);
+                  return;
+                }
+              }
+              break;
+            }
+          }
+        }
+        try {
+          decodePeak = Math.max(decodePeak, decoder.decodeQueueSize);
+          const pending = decoder.decodeQueueSize;
+          const now = performance.now();
+          if (pending < queueSoftLimit) overloadSince = null;
+          else if (overloadSince === null) overloadSince = now;
+          // Permit short output bursts rather than repeatedly reinitializing
+          // MediaCodec. Keep a hard cap and recover only at an IDR when
+          // actual queue pressure persists.
+          if (pending >= queueHardLimit ||
+              (overloadSince !== null && now - overloadSince >= 200)) {
+            resetDecodeQueue();
+            if (!isKey) {
+              requestKeyframe();
+              return;
+            }
+          }
+          if (!gotKeyframe) {
+            if (!isKey) return;
+            gotKeyframe = true;
+            setStatus("live", "Live");
+            if (!fullscreenRequested) {
+              fullscreenRequested = true;
+              setTimeout(() => requestAutoFullscreen(2), 400);
+            }
+          }
+          decoder.decode(new EncodedVideoChunk({
+            type: isKey ? "key" : "delta",
+            timestamp: ptsUs,
+            data: payload
+          }));
+          decodePeak = Math.max(decodePeak, decoder.decodeQueueSize);
+        } catch (err) {
+          console.warn("Video decode recovery:", err);
+          try {
+            resetDecodeQueue();
+            requestKeyframe();
+          } catch (resetError) {
+            setStatus("error", "Decoder recovery failed: " + resetError.message);
+          }
+        }
+      };
+
+      ws.onclose = (event) => {
+        clearTouches(false);
+        setTouchEnabled(false);
+        hasVisibleFrame = false;
+        gotKeyframe = false;
+        clearRenderQueue();
+        stopNativeRenderer();
+        if (decoder && decoder.state !== "closed") decoder.close();
+        releaseWakeLock();
+        setAudioActive(false);
+        if (statsTimer) {
+          clearInterval(statsTimer);
+          statsTimer = null;
+        }
+        if (sessionEnded) {
+          setStatus("", "Session ended");
+        } else if (event.code === 4009) {
+          setStatus("error", "Busy (another device connected)");
+        } else {
+          setStatus("error", "Disconnected — reconnecting...");
+          if (!reconnectTimer) {
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = null;
+              connect();
+            }, 1500);
+          }
+        }
+      };
+
+      ws.onerror = () => {
+        setStatus("error", "Connection error");
+      };
+    }
+
+    connect();
+  </script>
+</body>
+</html>

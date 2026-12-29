@@ -93,3 +93,11 @@ It remains available:
 ```powershell
 .\run.ps1 --resolution 1280x720 --fps 90 --bitrate 4500 --encoder nvenc --touch
 ```
+
+
+## Experimental Internet mode
+
+The separate **Internet…** button asks for your trusted HTTPS relay and its
+private secret, then requires a local confirmation and viewer approval.
+See [INTERNET.md](INTERNET.md) for deploying the relay and using the link.
+The normal USB Démarrer workflow remains unchanged.

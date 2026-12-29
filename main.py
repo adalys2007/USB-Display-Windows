@@ -35,6 +35,8 @@ def arguments(argv=None):
     p.add_argument("--port",type=int,default=8443)
     p.add_argument("--encoder",choices=["auto","nvenc","qsv","amf","x264"],default="auto")
     p.add_argument("--serial")
+    p.add_argument("--internet-relay", metavar="HTTPS_ORIGIN",
+                   help="Opt-in Internet mode via a trusted HTTPS relay; no ADB or inbound PC listener")
     p.add_argument("--audio",action="store_true")
     p.add_argument("--touch",action="store_true",help="Enable native Windows touch on the virtual monitor only")
     p.add_argument("--no-open",action="store_true")
@@ -49,6 +51,15 @@ def arguments(argv=None):
         p.error("port must be 1..65535 and bitrate 100..50000 kbps")
     if args.serial and not re.fullmatch(r"[A-Za-z0-9._:-]+",args.serial):
         p.error("Unsupported serial characters")
+    if args.internet_relay:
+        from internet_relay import origin_url
+        try:
+            args.internet_relay = origin_url(args.internet_relay)
+        except ValueError as exc:
+            p.error(str(exc))
+        if args.serial or args.adb:
+            p.error("--serial and --adb are USB-only")
+        args.no_tui = True
     return args
 
 
@@ -95,25 +106,41 @@ async def session(args, control=None):
         publish("starting")
     try:
         if stop.is_set(): raise SessionStopped()
-        adb = ADB(args.adb)
-        await asyncio.to_thread(adb.select,args.serial)
-        state.device_name, detected = await asyncio.to_thread(adb.details)
-        width,height = args.resolution or detected
+        internet = bool(args.internet_relay)
+        if internet:
+            from internet_host import InternetStreamServer
+            import os
+            secret = getattr(args,"relay_secret",None) or os.environ.get("USB_DISPLAY_RELAY_SECRET","")
+            server = InternetStreamServer(args.internet_relay,secret,key,state,log)
+            state.device_name = "Internet browser"
+            state.transport_mode = "Internet"
+            width,height = args.resolution or (1280,720)
+        else:
+            adb = ADB(args.adb)
+            await asyncio.to_thread(adb.select,args.serial)
+            state.device_name, detected = await asyncio.to_thread(adb.details)
+            width,height = args.resolution or detected
         state.resolution = f"{width}x{height}"
         publish()
         if stop.is_set(): raise SessionStopped()
         if control is None and not args.no_tui and not args.no_open and sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty():
             tui = TerminalUI(state,lambda:enqueue("open"),key.set,lambda:enqueue("audio"),quit_session)
             tui.start()
-        log(f"USB device: {state.device_name}")
-        server = StreamServer(args.port,key,lambda:enqueue("fullscreen"),state,log)
-        await server.start()
-        adb.pairing_token = server.token
-        await asyncio.to_thread(adb.reverse,args.port)
-        state.pairing_url = adb.display_url(args.phone_renderer,args.phone_decoder)
-        state.adb_tunnel = True
+        if internet:
+            log("Internet mode: connecting to the trusted HTTPS relay (no USB/ADB)")
+            await server.start()
+            state.pairing_url = server.display_url(args.phone_renderer,args.phone_decoder)
+            state.relay_connected = True
+        else:
+            log(f"USB device: {state.device_name}")
+            server = StreamServer(args.port,key,lambda:enqueue("fullscreen"),state,log)
+            await server.start()
+            adb.pairing_token = server.token
+            await asyncio.to_thread(adb.reverse,args.port)
+            state.pairing_url = adb.display_url(args.phone_renderer,args.phone_decoder)
+            state.adb_tunnel = True
+            state.stay_awake = await asyncio.to_thread(adb.keep_awake, log)
         publish()
-        state.stay_awake = await asyncio.to_thread(adb.keep_awake, log)
         if stop.is_set(): raise SessionStopped()
         display = VirtualDisplay(width,height,args.fps,log)
         target = await asyncio.to_thread(display.start)
@@ -154,18 +181,42 @@ async def session(args, control=None):
         if stop.is_set(): raise SessionStopped()
         if args.audio:
             await toggle()
-        if not args.no_open and not stop.is_set():
+        if adb and not args.no_open and not stop.is_set():
             try:
                 await asyncio.to_thread(adb.open,args.phone_renderer,args.phone_decoder)
             except Exception as exc:
                 log(f"Open Chrome manually: {exc}")
-        log("Ready: open the paired Android browser. Press O to reopen; Q/Ctrl+C to stop.")
-        if args.no_open and control is None:
-            print("Private session URL (do not share): "+state.pairing_url,flush=True)
+        if internet:
+            log("Relay ready. Open the private link on your trusted device within 5 minutes. Ctrl+C to stop.")
+        else:
+            log("Ready: open the paired Android browser. Press O to reopen; Q/Ctrl+C to stop.")
+        if (internet or args.no_open) and control is None:
+            print("Private session URL (only share with your trusted viewer): "+state.pairing_url,flush=True)
         publish("running" if not stop.is_set() else "stopping")
         next_adb_check = time.monotonic() + 3
+        approval_prompt = False
         while not stop.is_set():
-            if time.monotonic() >= next_adb_check:
+            if internet and state.remote_pending and control is None:
+                import msvcrt
+                if not approval_prompt:
+                    # Do not accept keystrokes entered before the pairing prompt.
+                    while msvcrt.kbhit():
+                        msvcrt.getwch()
+                    print("Viewer is waiting. Press Y to authorize or N to deny (30s).",flush=True)
+                    approval_prompt = True
+                if msvcrt.kbhit():
+                    choice=msvcrt.getwch().lower()
+                    if choice=="y":
+                        server.approve()
+                    elif choice=="n":
+                        stop.set()
+                        continue
+            if internet and server.finished:
+                if server.error:
+                    raise RuntimeError(server.error)
+                log("Internet viewer disconnected; removing virtual display.")
+                break
+            if adb and time.monotonic() >= next_adb_check:
                 if await asyncio.to_thread(adb.run,"get-state") != "device":
                     raise RuntimeError("USB device disconnected; reconnect before starting a new session")
                 next_adb_check = time.monotonic()+3
@@ -203,11 +254,13 @@ async def session(args, control=None):
             except asyncio.TimeoutError:
                 continue
             try:
-                if action == "audio":
+                if action == "approve" and internet:
+                    server.approve()
+                elif action == "audio":
                     await toggle()
-                elif action == "open":
+                elif action == "open" and adb:
                     await asyncio.to_thread(adb.open,args.phone_renderer,args.phone_decoder)
-                elif action == "fullscreen" and not args.no_open and not state.touch_enabled:
+                elif action == "fullscreen" and adb and not args.no_open and not state.touch_enabled:
                     await asyncio.to_thread(adb.fullscreen)
             except Exception as exc:
                 log(f"{action}: {exc}")
@@ -255,7 +308,7 @@ async def session(args, control=None):
             else:
                 print(summary,file=sys.stderr)
         else:
-            summary = "Session stopped; virtual monitor removed and USB tunnel cleaned up."
+            summary = "Session stopped; virtual monitor removed and connection cleaned up."
             if control is not None:
                 control.log(summary)
             else:
@@ -273,6 +326,13 @@ def main(argv=None):
     if sys.version_info < (3,11):
         print("Requires Python 3.11+.",file=sys.stderr)
         return 1
+    if args.internet_relay:
+        import os,getpass
+        if not sys.stdin or not sys.stdin.isatty():
+            print("Internet mode requires an interactive console for local viewer approval.",file=sys.stderr)
+            return 1
+        if not os.environ.get("USB_DISPLAY_RELAY_SECRET"):
+            args.relay_secret = getpass.getpass("Trusted relay secret: ")
     return asyncio.run(session(args))
 
 

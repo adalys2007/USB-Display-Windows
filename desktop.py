@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, simpledialog
 
 from desktop_controller import DesktopOptions, DesktopSession, load_options, save_options
 from runtime_support import app_dir
@@ -125,7 +125,7 @@ class DesktopApp:
         header=ttk.Frame(root,padding=(22,15,22,9));header.grid(row=0,column=0,sticky="ew")
         header.columnconfigure(0,weight=1)
         ttk.Label(header,text="USB-Display",style="Title.TLabel").grid(row=0,column=0,sticky="w")
-        ttk.Label(header,text="Écran étendu Windows 11 · USB",foreground=MUTED).grid(row=1,column=0,sticky="w")
+        ttk.Label(header,text="Écran étendu Windows 11 · USB / Internet",foreground=MUTED).grid(row=1,column=0,sticky="w")
         self.status=tk.Label(header,text="PRÊT",bg="#1c3331",fg=ACCENT,padx=14,pady=7,
                              font=("Segoe UI",10,"bold"))
         self.status.grid(row=0,column=1,rowspan=2,sticky="e")
@@ -163,6 +163,9 @@ class DesktopApp:
         self.adb_note.grid(row=0,column=0,sticky="w")
         browse=ttk.Button(adbrow,text="ADB…",command=self.choose_adb);browse.grid(row=0,column=1,sticky="e")
         self.setting_widgets.append((browse,"normal"))
+        internet=ttk.Button(adbrow,text="Internet…",command=self.start_internet)
+        internet.grid(row=1,column=0,columnspan=2,sticky="ew",pady=(5,0))
+        self.setting_widgets.append((internet,"normal"))
         left.rowconfigure(14,weight=1)
         controls=ttk.Frame(left,style="Card.TFrame");controls.grid(row=15,column=0,columnspan=2,sticky="ew",pady=(14,0))
         controls.columnconfigure((0,1),weight=1)
@@ -189,7 +192,7 @@ class DesktopApp:
 
         metrics=ttk.Frame(right);metrics.grid(row=1,column=0,sticky="ew",pady=(0,12))
         self.metric_values={}
-        for i,(key,label) in enumerate((("drawn","FPS Android"),("encoded","FPS encodés"),("mbps","Débit USB"))):
+        for i,(key,label) in enumerate((("drawn","FPS Android"),("encoded","FPS encodés"),("mbps","Débit"))):
             metrics.columnconfigure(i,weight=1,uniform="metrics")
             card=ttk.Frame(metrics,style="Card.TFrame",padding=(14,12));card.grid(row=0,column=i,sticky="nsew",padx=(0,8) if i<2 else 0)
             ttk.Label(card,text=label,style="Muted.TLabel").pack(anchor="w")
@@ -292,19 +295,33 @@ class DesktopApp:
         self.start_btn.configure(state="disabled" if locked or self.discovering else "normal")
         self.stop_btn.configure(state="normal" if locked else "disabled")
 
-    def start(self):
+    def start_internet(self):
+        if self.session or self.discovering:return
+        relay=simpledialog.askstring("Internet — relais privé","Adresse HTTPS du relais de confiance :",parent=self.root)
+        if not relay:return
+        secret=simpledialog.askstring("Internet — authentification","Clé secrète du relais :",show="*",parent=self.root)
+        if not secret:return
+        if not messagebox.askyesno("Autoriser une session Internet",
+            "Le relais de confiance transmettra l'écran virtuel et, si activés, l'audio et le tactile. "
+            "Seule la personne possédant le lien privé pourra se connecter. "
+            "Démarrer cette session ?",parent=self.root):return
+        self.start(relay.strip(),secret.strip())
+
+    def start(self,relay="",secret=""):
         if self.session or self.discovering:return
         try:
             options=self.read_options()
+            if relay:
+                options=replace(options,internet_relay=relay,relay_secret=secret,serial="",adb="")
             session=DesktopSession(options)
         except Exception as exc:
             messagebox.showerror("Configuration invalide",str(exc),parent=self.root);return
         try:save_options(options)
         except OSError as exc:self.append_log(f"Réglages non enregistrés : {exc}")
-        self.options=options
+        self.options=replace(options,relay_secret="")
         self.session=session
-        self.url=f"http://localhost:{options.port}"
-        if (options.phone_renderer,options.phone_decoder)!=("auto","hw"):
+        self.url="" if relay else f"http://localhost:{options.port}"
+        if not relay and (options.phone_renderer,options.phone_decoder)!=("auto","hw"):
             self.url+=f"/?profile={options.phone_renderer}-{options.phone_decoder}"
         self.url_label.configure(text=self.url)
         self.lock_settings(True)
@@ -336,14 +353,20 @@ class DesktopApp:
         ready=phase=="running"
         for button in (self.open_btn,self.key_btn,self.audio_btn):
             button.configure(state="normal" if ready else "disabled")
-        self.copy_url.configure(state="normal" if ready else "disabled")
+        self.copy_url.configure(state="normal" if ready and state and state.pairing_url else "disabled")
         if not state:return
+        if state.transport_mode=="Internet":
+            self.open_btn.configure(text="Autoriser le téléphone",
+                state="normal" if ready and state.remote_pending else "disabled",
+                command=lambda:self.action("approve"))
+        else:
+            self.open_btn.configure(text="Rouvrir écran",command=lambda:self.action("open"))
         if state.pairing_url:
             self.url=state.pairing_url
             self.url_label.configure(text="Lien de session privé · Copier")
-        self.viewer.configure(text="En direct" if state.client_connected else "En attente" if state.adb_tunnel else "Hors ligne",
+        self.viewer.configure(text="Autorisation requise" if state.remote_pending else "En direct" if state.client_connected else "En attente" if (state.adb_tunnel or state.relay_connected) else "Hors ligne",
                               fg=GOOD if state.client_connected else MUTED)
-        self.session_info.configure(text=f"{state.device_name}  ·  {state.resolution} @ {state.fps_target} FPS")
+        self.session_info.configure(text=f"{state.transport_mode} · {state.device_name}  ·  {state.resolution} @ {state.fps_target} FPS")
         self.detail.configure(text=f"{state.monitor_name if state.monitor_active else 'Écran inactif'}   ·   {state.encoder_label}   ·   Tactile {'ON' if state.touch_enabled else 'OFF'}   ·   Audio {'ON' if state.audio_enabled else 'OFF'}")
         self.audio_btn.configure(text="Couper audio" if state.audio_enabled else "Activer audio")
         self.metric_values["drawn"].configure(text=f"{state.browser_stats[2]:.1f}" if state.browser_stats else "—")

@@ -781,7 +781,9 @@
       startRenderer();
 
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      ws = new WebSocket(`${proto}//${location.host}/ws`);
+      const internetMode = /^\/view\/[-_A-Za-z0-9]{22}\/$/.test(location.pathname || "");
+      const socketPath = internetMode ? location.pathname + "ws" : "/ws";
+      ws = new WebSocket(`${proto}//${location.host}${socketPath}`);
       ws.binaryType = "arraybuffer";
 
       ws.onopen = () => {
@@ -935,6 +937,9 @@
         }
         if (sessionEnded) {
           setStatus("", "Session ended");
+        } else if (internetMode) {
+          sessionEnded = true;
+          setStatus("error", "Internet session ended — start a new session on the PC");
         } else if (event.code === 4009) {
           setStatus("error", "Busy (another device connected)");
         } else {

@@ -137,22 +137,35 @@ class StreamServer:
             raise web.HTTPForbidden()
         ws = web.WebSocketResponse(max_msg_size=4096,heartbeat=15,compress=False)
         await ws.prepare(request)
+        return await self.serve_viewer(ws, request.remote or "-")
+
+    async def serve_viewer(self, ws, client_label, approval=None):
+        """Common authorized viewer lifecycle for USB and the outbound relay."""
         if self.ws is not None and not self.ws.closed:
             await ws.close(code=4009,message=b"Another device is already connected")
             return ws
         self.ws = ws
-        self.queue = asyncio.Queue(maxsize=24)
-        q = self.queue
-        self.wait_key = True
-        self.last_fullscreen = 0
-        self.state.client_connected = True
-        self.state.browser_stats = None
-        self.browser_at = 0.
-        self.state.client_ip = request.remote or "-"
-        self.keyframe.set()
-        self.log("Android browser connected")
+        q = asyncio.Queue(maxsize=24)
+        def activate():
+            self.queue = q
+            self.wait_key = True
+            self.last_fullscreen = 0
+            self.state.client_connected = True
+            self.state.browser_stats = None
+            self.browser_at = 0.
+            self.state.client_ip = client_label
+            self.keyframe.set()
+            self.log("Android browser connected")
+        if approval is None:
+            activate()
         async def writer():
             try:
+                if approval is not None:
+                    # No queue, audio, video or input until the host approves.
+                    await asyncio.wait_for(approval.wait(),30)
+                    if self.stopped or ws.closed:
+                        return
+                    activate()
                 await ws.send_str("audio:on" if self.audio else "audio:off")
                 if self.touch is not None:
                     await ws.send_str("input:touch")
@@ -187,6 +200,8 @@ class StreamServer:
         last_key_request = float("-inf")
         try:
             async for msg in ws:
+                if approval is not None and not self.state.client_connected:
+                    continue
                 now = time.monotonic()
                 allowance = min(300., allowance + (now-received_at)*300)
                 received_at = now
@@ -259,6 +274,8 @@ class StreamServer:
         self.keyframe.set()
         if self.queue:
             self.queue.put_nowait("audio:on" if self.audio else "audio:off")
+            if self.touch is not None:
+                self.queue.put_nowait("input:touch")
 
     def _drain(self):
         with self.lock:

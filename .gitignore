@@ -34,3 +34,6 @@ htmlcov/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Private Internet relay environment file
+relay.env

@@ -11,9 +11,9 @@ certification is claimed.
 
 ## Trust model
 
-- The host listens on IPv4 loopback only, with one viewer. ADB reverse is
+- In USB mode, the host listens on IPv4 loopback only, with one viewer. ADB reverse is
   installed only for the selected authorized USB transport. No LAN listener,
-  cloud relay, telemetry collector or Wi-Fi streaming mode is provided.
+  cloud relay, telemetry collector or Wi-Fi streaming is used in USB mode.
 - Each run generates a new 192-bit random pairing credential. ADB opens the
   private pairing URL; a successful pair redirects to a credential-free
   viewer URL and supplies an HttpOnly, SameSite=Strict cookie. Unpaired
@@ -48,3 +48,14 @@ local administrators, malicious drivers, a compromised phone, or a shared
 browser profile. Windows security mechanisms remain enabled. Builds produced
 by the local build script are not Authenticode signed. Dependency updates
 and hardware validation are required before distributing binaries.
+
+
+## Experimental Internet transport
+
+See INTERNET.md for the distinct trust model. The optional self-hosted relay
+is authenticated, HTTPS/WSS only (via a reverse proxy), single-owner and
+single-viewer. A one-use private link plus local PC approval are required.
+The Windows host initiates an outbound connection and creates no inbound
+listener. TLS terminates at the trusted relay; media is not end-to-end
+encrypted against it. Never expose the relay without HTTPS, never publish
+the relay secret, and never authorize unexpected viewers.

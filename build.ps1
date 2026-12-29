@@ -50,7 +50,7 @@ foreach ($file in @("AdbWinApi.dll","AdbWinUsbApi.dll","libusb-1.0.dll","NOTICE.
     $source = Join-Path $adbSource $file
     if (Test-Path -LiteralPath $source -PathType Leaf) { Copy-Item -LiteralPath $source -Destination $targetTools }
 }
-foreach ($file in @("README.md","TESTING.md","LICENSE","DESKTOP.md","SECURITY.md")) {
+foreach ($file in @("README.md","TESTING.md","LICENSE","DESKTOP.md","SECURITY.md","INTERNET.md")) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $release
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "drivers") -Destination $release -Recurse

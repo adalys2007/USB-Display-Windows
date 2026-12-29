@@ -1,0 +1,2 @@
+# Standalone Linux relay: no Windows, ADB, PyAV or desktop dependencies.
+aiohttp>=3.14.5,<4

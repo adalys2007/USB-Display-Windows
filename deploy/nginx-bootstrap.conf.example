@@ -1,0 +1,12 @@
+# Replace display.example.org with your actual DNS name.
+# Install this HTTP-only config before requesting the first certificate.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name display.example.org;
+    location /.well-known/acme-challenge/ {
+        root /var/www/usb-display-acme;
+        try_files $uri =404;
+    }
+    location / { return 404; }
+}

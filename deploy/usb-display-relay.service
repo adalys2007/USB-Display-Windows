@@ -1,0 +1,28 @@
+[Unit]
+Description=USB-Display private Internet relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=usbdisplay
+Group=usbdisplay
+WorkingDirectory=/opt/usb-display-relay
+EnvironmentFile=/etc/usb-display-relay/relay.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/usb-display-relay/.venv/bin/python /opt/usb-display-relay/internet_relay.py --port 8765
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+UMask=0077
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

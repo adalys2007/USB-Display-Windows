@@ -153,3 +153,14 @@ in these tests; real Windows touch/gesture validation is still required.
   They exercise startup, cancellation before launch, runtime commands,
   settings validation and cleanup. Hardware/UI verification still requires
   real Windows 11 and Android.
+
+
+## Experimental Internet mode
+
+Run the same full suite (48 cases in the Internet branch) and the browser
+client Node test. `tests/test_internet.py` checks TLS, relay authorization,
+one-use pairing, 30-second local approval gating, actual bidirectional
+WebSocket packet forwarding, host and viewer teardown, and simulated
+Windows boundary cleanup without ADB. The TLS test uses an ephemeral private
+test certificate (OpenSSL is required for this case). See INTERNET.md for
+external-network and Windows/Android hardware acceptance.

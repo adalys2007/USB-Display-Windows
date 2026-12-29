@@ -51,6 +51,9 @@ class DisplayState:
     audio_enabled: bool = False
     touch_enabled: bool = False
     adb_tunnel: bool = False
+    transport_mode: str = "USB"
+    relay_connected: bool = False
+    remote_pending: bool = False
     port: int = 8443
     pairing_url: str = field(default="",repr=False)
     stay_awake: bool = False

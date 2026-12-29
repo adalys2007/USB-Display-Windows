@@ -16,6 +16,13 @@ The initial implementation was developed in a Linux sandbox. See TESTING.md for 
 the physical acceptance procedure. This is a source release, not a certified
 driver or a verified Windows installer executable.
 
+## Experimental Internet mode (feature branch)
+
+See [INTERNET.md](INTERNET.md) to deploy a private HTTPS/WSS relay, connect a
+browser over a different network, and approve the viewer locally on Windows.
+USB remains the default stable transport. Internet mode requires a trusted
+relay; it is not WebRTC or end-to-end encrypted against the relay operator.
+
 ## Quick start
 
 ### Requirements

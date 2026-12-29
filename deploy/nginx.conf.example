@@ -1,0 +1,42 @@
+# Include ONE copy of this file in the nginx http context (e.g. sites-enabled).
+# Replace every display.example.org with your DNS name. Obtain cert first.
+map $http_upgrade $usb_display_connection {
+    default upgrade;
+    ''      close;
+}
+limit_req_zone $binary_remote_addr zone=usb_pair:10m rate=6r/s;
+limit_conn_zone $binary_remote_addr zone=usb_clients:10m;
+server {
+    listen 80;
+    listen [::]:80;
+    server_name display.example.org;
+    location /.well-known/acme-challenge/ {
+        root /var/www/usb-display-acme;
+        try_files $uri =404;
+    }
+    location / { return 308 https://display.example.org$request_uri; }
+}
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name display.example.org;
+    ssl_certificate /etc/letsencrypt/live/display.example.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/display.example.org/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    add_header Strict-Transport-Security "max-age=86400" always;
+    access_log off;
+    client_max_body_size 1k;
+    limit_conn usb_clients 15;
+    location / {
+        limit_req zone=usb_pair burst=20 nodelay;
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $usb_display_connection;
+        proxy_set_header Origin $http_origin;
+        proxy_buffering off;
+        proxy_read_timeout 75s;
+        proxy_send_timeout 10s;
+    }
+}

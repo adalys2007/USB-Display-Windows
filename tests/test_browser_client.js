@@ -15,7 +15,7 @@ class Decoder {
 }
 class Socket {
   static OPEN=1;
-  constructor() {this.readyState=1;this.sent=[];}
+  constructor(url) {this.url=url;this.readyState=1;this.sent=[];}
   send(message){this.sent.push(message);}
 }
 const tick = () => new Promise(resolve=>setImmediate(resolve));
@@ -26,7 +26,7 @@ const buffer = (type, bytes) => {
 const key = buffer(1,[0,0,0,1,0x67,0x42,0x00,0x20,0,0,0,1,0x65]);
 const delta = buffer(0,[0,0,1,0x41]);
 
-async function boot(search='', native=false, failWrite=false) {
+async function boot(search='', native=false, failWrite=false, remotePath='') {
   const h = {drawCalls:0,clock:0,nextId:0,callbacks:new Map(),videoCallbacks:new Map(),
              intervals:[],writes:[],stopped:0,aborted:0,stageEvents:new Map(),windowEvents:new Map()};
   const el = {classList:{add(){},remove(){}},addEventListener(){},getContext(type){
@@ -55,7 +55,7 @@ async function boot(search='', native=false, failWrite=false) {
   const ctx = {
     document, window:{VideoDecoder:Decoder,addEventListener(type,fn){h.windowEvents.set(type,fn);},...(native?{MediaStreamTrackGenerator:Track}:{})}, VideoDecoder:Decoder,
     WebSocket:Socket, navigator:{}, URLSearchParams, MediaStream:class {constructor(tracks){this.tracks=tracks;}},
-    location:{protocol:'http:',host:'localhost:8443',search},
+    location:{protocol:remotePath?'https:':'http:',host:remotePath?'relay.example.org':'localhost:8443',search,pathname:remotePath||'/'},
     ArrayBuffer, Uint8Array, DataView, EncodedVideoChunk:class { constructor(config){Object.assign(this,config);} },
     requestAnimationFrame(fn){h.callbacks.set(++h.nextId,fn);return h.nextId;},
     cancelAnimationFrame(id){h.callbacks.delete(id);},
@@ -171,7 +171,20 @@ async function testTouch() {
   assert.equal(ws.sent.at(-1),'touch:cancel');
   ws.onclose({code:1000});
 }
+async function testInternetPath() {
+  const h=await boot('?profile=native-hw',true,false,'/view/ABCDEFGHIJKLMNOPQRSTUV/');
+  assert.equal(h.ws.url,'wss://relay.example.org/view/ABCDEFGHIJKLMNOPQRSTUV/ws');
+  h.ws.onmessage({data:key});
+  assert.equal(h.decoder.chunks.length,1);
+  h.ws.onclose({code:1000});
+  assert.equal(h.run('sessionEnded'),true);
+  assert.equal(h.run('reconnectTimer'),null);
+  const usb=await boot();
+  assert.equal(usb.ws.url,'ws://localhost:8443/ws');
+  usb.ws.onclose({code:1000});
+  assert.notEqual(usb.run('reconnectTimer'),null);
+}
 (async () => {
-  await testRafAndQueue(); await testNative(); await testCanvasFallback(); await testTouch();
+  await testRafAndQueue(); await testNative(); await testCanvasFallback(); await testTouch(); await testInternetPath();
   console.log('PASS native presentation, bounded writes, Canvas fallback, decoder preferences, sustained overload, stats, normalized multi-touch and cleanup');
 })().catch(error=>{console.error(error);process.exitCode=1;});

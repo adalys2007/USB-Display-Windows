@@ -1,5 +1,5 @@
 """Thread-safe bridge from a native desktop UI to the existing session engine."""
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from collections import deque
 import asyncio
 import argparse
@@ -23,6 +23,8 @@ class DesktopOptions:
     phone_decoder: str = "hw"
     port: int = 8443
     adb: str = ""
+    internet_relay: str = ""
+    relay_secret: str = field(default="",repr=False)
 
     def arguments(self):
         from main import arguments, parse_resolution
@@ -39,15 +41,23 @@ class DesktopOptions:
                     "--bitrate", str(self.bitrate), "--encoder", self.encoder,
                     "--phone-renderer", self.phone_renderer, "--phone-decoder", self.phone_decoder,
                     "--port", str(self.port), "--no-tui"]
-            if self.serial:
-                argv += ["--serial",self.serial]
-            if self.adb:
-                argv += ["--adb",self.adb]
+            if self.internet_relay:
+                from internet_relay import validate_secret
+                validate_secret(self.relay_secret)
+                argv += ["--internet-relay",self.internet_relay]
+            else:
+                if self.serial:
+                    argv += ["--serial",self.serial]
+                if self.adb:
+                    argv += ["--adb",self.adb]
             if self.audio:
                 argv.append("--audio")
             if self.touch:
                 argv.append("--touch")
-            return arguments(argv)
+            args=arguments(argv)
+            if self.internet_relay:
+                args.relay_secret=self.relay_secret
+            return args
         except (SystemExit,argparse.ArgumentTypeError) as exc:
             raise ValueError(str(exc) if isinstance(exc,argparse.ArgumentTypeError) else "Invalid session settings") from exc
 
@@ -65,10 +75,13 @@ def load_options(path=None):
             return DesktopOptions()
         defaults=DesktopOptions()
         fields={k:v for k,v in data.items() if k in allowed and type(v)==type(getattr(defaults,k))}
+        # Never use a relay or private credential saved by an older build.
+        fields.pop("internet_relay",None)
+        fields.pop("relay_secret",None)
         options=DesktopOptions(**fields)
         options.arguments()
         # Do not silently re-enable remote input across application restarts.
-        return replace(options,serial="",touch=False,audio=False,adb="")
+        return replace(options,serial="",touch=False,audio=False,adb="",internet_relay="",relay_secret="")
     except (OSError,ValueError,TypeError,AttributeError):
         return DesktopOptions()
 
@@ -78,7 +91,7 @@ def save_options(options,path=None):
     path=path or settings_path()
     path.parent.mkdir(parents=True,exist_ok=True)
     temp=path.with_suffix(".tmp")
-    temp.write_text(json.dumps(asdict(replace(options,serial="",touch=False,audio=False,adb="")),indent=2),encoding="utf-8")
+    temp.write_text(json.dumps(asdict(replace(options,serial="",touch=False,audio=False,adb="",internet_relay="",relay_secret="")),indent=2),encoding="utf-8")
     os.replace(temp,path)
 
 
@@ -141,7 +154,7 @@ class SessionBridge:
                     pass
 
     def action(self,name):
-        if name not in ("open","audio","keyframe"):
+        if name not in ("open","audio","keyframe","approve"):
             return False
         with self._lock:
             if self.stop_requested.is_set() or self._phase!="running" or not self._loop:
